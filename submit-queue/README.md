@@ -44,6 +44,14 @@ node submit-queue/queue.mjs install "C:\实际路径\gh.exe"
 
 安装只设置本仓库的 `core.hooksPath=.githooks`，不会设置全局 Git 配置。如果已有其他 hooksPath，安装会停止，需先合并钩子。检查范围仅为配置中的 GitHub 仓库，不拦截另一个内网 remote。
 
+如果 GitHub CLI 必须通过代理访问 GitHub，可只为当前仓库配置，地址按本机实际情况填写：
+
+```powershell
+git config --local submitqueue.httpsProxy "http://127.0.0.1:7890"
+```
+
+脚本只为它启动的 GitHub CLI 子进程使用这个代理，不修改系统代理。`gh auth login` 是独立命令，登录时若也需要代理，在该终端中先设置 `$env:HTTPS_PROXY`。
+
 ## 一个人测试完整流程
 
 下面的授权和交接命令由维护人 `D0503` 执行。先新建测试分支：

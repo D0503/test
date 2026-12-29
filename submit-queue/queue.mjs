@@ -99,7 +99,10 @@ function api(endpoint, { method = 'GET', body } = {}) {
   const args = ['api', '--hostname', 'github.com', '-H', 'Accept: application/vnd.github+json',
     '-H', 'Cache-Control: no-cache', '--method', method, endpoint];
   if (body !== undefined) args.push('--input', '-');
-  const text = run(ghPath(), args, { input: body === undefined ? undefined : JSON.stringify(body) });
+  let proxy = '';
+  try { proxy = git('config', '--local', '--get', 'submitqueue.httpsProxy'); } catch { /* 使用调用方环境。 */ }
+  const env = proxy ? { ...process.env, HTTPS_PROXY: proxy } : process.env;
+  const text = run(ghPath(), args, { env, input: body === undefined ? undefined : JSON.stringify(body) });
   try { return JSON.parse(text); } catch { throw new Error('GitHub API 未返回有效 JSON。'); }
 }
 
