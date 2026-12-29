@@ -8,6 +8,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = dirname(here);
 const configPath = join(here, 'config.json');
 const stages = ['idle', 'external_submit', 'internal_sync'];
+const grantLockRef = 'refs/tags/submit-queue-grant-lock';
 const emptyState = () => ({ version: 1, owner: '', requirement: '', branch: '', stage: 'idle', sourceSha: '' });
 
 function run(file, args, options = {}) {
@@ -66,7 +67,7 @@ export function parseUpdates(input) {
 }
 
 export function evaluatePush(state, actor, updates) {
-  if (state.stage === 'idle') return { allowed: false, message: '尚未分配提交资格，请联系维护人排队。' };
+  if (state.stage === 'idle') return { allowed: false, message: '尚未申请提交资格，请先执行 grant <需求单> <分支>。' };
   if (state.stage === 'internal_sync') {
     return { allowed: false, message: `${state.owner} 正在同步内网（${state.requirement}），所有外网推送暂停。` };
   }
@@ -81,6 +82,27 @@ export function evaluatePush(state, actor, updates) {
     }
   }
   return { allowed: true, message: `已放行 ${actor}：${state.requirement} → ${state.branch}` };
+}
+
+export function requireHolder(state, actor) {
+  if (state.stage === 'idle' || state.owner.toLowerCase() !== actor.toLowerCase()) {
+    throw new Error(`只有当前持有人 ${state.owner || '（尚无人申请）'} 可以执行 sync 或 finish；当前账号：${actor}。`);
+  }
+}
+
+export async function requestGrant(client, actor, requirement, branch) {
+  // 空闲检查放在互斥区内，避免两名申请者都根据旧的 idle 状态写入。
+  const lease = await client.acquire();
+  try {
+    const state = await client.read();
+    if (state.stage !== 'idle') throw new Error(`${state.owner} 正在占用（${state.requirement}），请等待其 finish 后再申请。`);
+    const next = { ...emptyState(), owner: actor, requirement, branch, stage: 'external_submit' };
+    await client.write(next);
+    return next;
+  } finally {
+    // 只有成功取得本次锁的调用才会执行释放；申请失败不能删除他人的锁。
+    await client.release(lease);
+  }
 }
 
 function loadConfig() {
@@ -103,6 +125,7 @@ function api(endpoint, { method = 'GET', body } = {}) {
   try { proxy = git('config', '--local', '--get', 'submitqueue.httpsProxy'); } catch { /* 使用调用方环境。 */ }
   const env = proxy ? { ...process.env, HTTPS_PROXY: proxy } : process.env;
   const text = run(ghPath(), args, { env, input: body === undefined ? undefined : JSON.stringify(body) });
+  if (!text) return null;
   try { return JSON.parse(text); } catch { throw new Error('GitHub API 未返回有效 JSON。'); }
 }
 
@@ -131,7 +154,32 @@ function writeSharedState(config, state) {
 }
 
 function requireMaintainer(config, actor) {
-  if (actor.toLowerCase() !== config.maintainer.toLowerCase()) throw new Error(`只有维护人 ${config.maintainer} 可以分配或交接资格。`);
+  if (actor.toLowerCase() !== config.maintainer.toLowerCase()) throw new Error(`只有维护人 ${config.maintainer} 可以初始化状态 Issue。`);
+}
+
+function grantClient(config) {
+  const base = `repos/${config.repository}`;
+  const lockPath = `${base}/git/refs/${grantLockRef.slice('refs/'.length)}`;
+  return {
+    acquire() {
+      const commits = api(`${base}/commits?per_page=1`);
+      const sha = commits[0]?.sha;
+      if (!/^[a-f\d]{40}$/i.test(sha ?? '')) throw new Error('无法取得远端提交，未申请资格。');
+      try {
+        return api(`${base}/git/refs`, { method: 'POST', body: { ref: grantLockRef, sha } });
+      } catch (error) {
+        throw new Error(`未能取得申请锁，可能有人正在申请，或当前账号缺少仓库写权限。请稍后查看 status 再重试。原始错误：${error.message}`);
+      }
+    },
+    read: () => readSharedState(config),
+    write: state => writeSharedState(config, state),
+    release() {
+      try { api(lockPath, { method: 'DELETE' }); }
+      catch (error) {
+        throw new Error(`申请锁未能释放，请先查看 status，勿直接重新申请。锁标签：submit-queue-grant-lock。原始错误：${error.message}`);
+      }
+    }
+  };
 }
 
 async function readInput() {
@@ -163,9 +211,9 @@ async function main() {
   install [gh.exe完整路径]               为当前仓库安装钩子
   status                                查看共享状态
   check                                 只读检查当前分支是否可推送到 origin
-  grant <GitHub账号> <需求单> <分支>       维护人分配资格
-  sync                                  维护人固定外网 SHA，进入内网同步阶段
-  finish --confirm-merged <内网MR编号>     维护人人工确认内网已合入，释放资格
+  grant <需求单> <分支>                  当前登录账号申请自己的提交资格
+  sync                                  当前持有人固定外网 SHA，进入内网同步阶段
+  finish --confirm-merged <内网MR编号>     当前持有人确认内网已合入，释放资格
 命令前加 node submit-queue/queue.mjs；hook 由 Git 自动调用。`);
     return;
   }
@@ -214,18 +262,18 @@ async function main() {
     return;
   }
   if (!['grant', 'sync', 'finish'].includes(command)) throw new Error(`未知命令：${command}`);
-  requireMaintainer(config, currentActor());
-  const state = readSharedState(config);
+  const actor = currentActor();
   if (command === 'grant') {
-    const [owner, requirement, branch] = args;
-    if (state.stage !== 'idle') throw new Error('已有需求占用，请先确认内网合入并执行 finish。');
-    if (args.length !== 3 || !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(owner ?? '') || !requirement?.trim() || !branch) {
-      throw new Error('用法：grant <GitHub账号> <需求单> <分支>');
+    const [requirement, branch] = args;
+    if (args.length !== 2 || !requirement?.trim() || !branch) {
+      throw new Error('用法：grant <需求单> <分支>；持有人自动使用当前登录账号，不能指定其他人。');
     }
     git('check-ref-format', '--branch', branch);
-    writeSharedState(config, { ...emptyState(), owner, requirement, branch, stage: 'external_submit' });
+    await requestGrant(grantClient(config), actor, requirement, branch);
     return;
   }
+  const state = readSharedState(config);
+  requireHolder(state, actor);
   if (command === 'sync') {
     if (state.stage !== 'external_submit') throw new Error('只有外网提交阶段可以开始内网同步。');
     const path = state.branch.split('/').map(encodeURIComponent).join('/');
@@ -240,14 +288,14 @@ async function main() {
     throw new Error('先进入 internal_sync；确认内网远端 MR 已合入后执行 finish --confirm-merged <内网MR编号>。');
   }
   api(`${issueEndpoint(config)}/comments`, { method: 'POST', body: {
-    body: `完成交接\n\n负责人：${state.owner}\n需求：${state.requirement}\n外网分支：${state.branch}\n来源 SHA：${state.sourceSha}\n内网合入编号：${args[1]}\n确认方式：维护人人工确认内网远端已合入。`
+    body: `${args[1].startsWith('DEMO-') ? '演示交接（模拟内网合入）' : '完成交接'}\n\n负责人：${state.owner}\n需求：${state.requirement}\n外网分支：${state.branch}\n来源 SHA：${state.sourceSha}\n内网合入编号：${args[1]}\n确认账号：${actor}\n确认方式：当前持有人通过命令人工确认；DEMO- 编号仅表示模拟，不核验真实内网。`
   } });
   writeSharedState(config, emptyState());
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(error => {
-    console.error(`[提交排队] ${error.message}\n本次操作未放行。请检查 gh 登录、状态 Issue 或联系维护人。`);
+    console.error(`[提交排队] ${error.message}\n操作失败或未完成。请查看 status，检查 gh 登录、状态 Issue 或联系维护人。`);
     process.exitCode = 1;
   });
 }

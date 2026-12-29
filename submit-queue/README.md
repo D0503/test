@@ -1,112 +1,100 @@
 # 内外网提交排队示例
 
-在 `D0503/test` 的固定 Issue 正文保存提交资格。每个开发者安装本地 `pre-push` 后，正常 `git push` 会实时读取状态、核对账号和目标分支。状态不可读或格式错误时阻止推送。
+使用 [固定状态 Issue](https://github.com/D0503/test/issues/1) 保存提交资格。每位协作者在空闲时为自己申请资格；只有当前持有人本人可以开始内网同步、确认完成并释放。代码继续在原来的 `main` 分支开发。
 
-## 环境
+正常 `git push` 会通过本地 `pre-push` 实时读取状态，核对账号和目标分支。状态不可读或格式错误时阻止推送。
+
+## 环境和安装
 
 - Node.js 18 及以上、Git、GitHub CLI（`gh`）。
-- 每位开发者使用自己的账号执行 `gh auth login`，并确保该账号与 Git 推送所使用的账号一致。
-- 本地钩子不能验证实际 SSH/HTTPS 推送身份，也不能阻止关闭钩子、跳过验证或通过 GitHub 网页修改仓库。
+- 每位协作者使用自己的账号执行 `gh auth login`，并确保该账号与 Git 推送的账号一致。
+- 需要对该仓库具有代码写入和 Issue 读写权限；不是任意外部账号都能申请。
 
-## 本地离线测试
-
-在仓库根目录运行：
+维护人 `D0503` 仅在 `config.json` 尚无 Issue 编号时执行一次初始化：
 
 ```powershell
-node --test submit-queue/queue.test.mjs
-```
-
-测试覆盖 A 放行、B 拦截、内网同步阶段全部拦截、错误分支/删除/标签拦截及损坏状态拦截，不修改 GitHub 状态、不向远端推送。
-
-## 初始化和安装
-
-维护人 `D0503` 先执行一次（`config.json` 已有 Issue 编号时跳过 init）：
-
-```powershell
-gh auth login
 node submit-queue/queue.mjs init
 ```
 
-`init` 创建一个初始阶段为 `idle` 的状态 Issue，并把实际 Issue 编号写入 `config.json`。该配置需要随示例代码一起提交，让所有人读取同一个 Issue。部署示例代码的首次推送应在安装钩子前完成。
+初始化会创建状态 Issue 并更新 config.json。该配置需要随代码提交。首次部署时，在启用钩子前推送示例代码和配置。
 
-每个本地克隆分别安装：
+每个本地克隆分别安装钩子：
 
 ```powershell
 node submit-queue/queue.mjs install
 node submit-queue/queue.mjs status
 ```
 
-如果 gh.exe 没有加入 PATH，安装时传入它的完整路径：
+通常在 PATH 中使用已登录的 gh。若 gh.exe 未加入 PATH，安装时传入它的完整路径：
 
 ```powershell
 node submit-queue/queue.mjs install "C:\实际路径\gh.exe"
 ```
 
-安装只设置本仓库的 `core.hooksPath=.githooks`，不会设置全局 Git 配置。如果已有其他 hooksPath，安装会停止，需先合并钩子。检查范围仅为配置中的 GitHub 仓库，不拦截另一个内网 remote。
+安装只设置本仓库的 `core.hooksPath=.githooks`，不会设置全局 Git 配置。已有其他 hooksPath 时会停止，需先合并钩子。检查仅作用于配置中的 GitHub 外网仓库，不拦截其他内网 remote。
 
-如果 GitHub CLI 必须通过代理访问 GitHub，可只为当前仓库配置，地址按本机实际情况填写：
+若本机访问 GitHub 需要代理，可只为当前仓库设置：
 
 ```powershell
 git config --local submitqueue.httpsProxy "http://127.0.0.1:7890"
 ```
 
-脚本只为它启动的 GitHub CLI 子进程使用这个代理，不修改系统代理。`gh auth login` 是独立命令，登录时若也需要代理，在该终端中先设置 `$env:HTTPS_PROXY`。
+地址应使用本机实际代理。脚本只为启动的 GitHub CLI 子进程使用代理，不修改系统设置。独立执行 `gh auth login` 时，如也需要代理，应先在该终端设置 `$env:HTTPS_PROXY`。
 
-## 一个人测试完整流程
+## 在当前 main 分支真实测试
 
-下面的授权和交接命令由维护人 `D0503` 执行。先新建测试分支：
-
-```powershell
-git switch -c feature/REQ-DEMO-001
-```
-
-1. 验证空闲时阻止：
+在仓库根目录执行。先查看状态，确认没有其他人正在占用：
 
 ```powershell
-node submit-queue/queue.mjs check
+node submit-queue/queue.mjs status
 ```
 
-应提示“尚未分配提交资格”，退出码为 1。
-
-2. 模拟轮到别人：
+### 1. 为自己申请
 
 ```powershell
-node submit-queue/queue.mjs grant another-developer REQ-DEMO-001 feature/REQ-DEMO-001
-node submit-queue/queue.mjs check
+node submit-queue/queue.mjs grant REQ-REAL-001 main
 ```
 
-你的账号是 D0503，因此应被阻止。接着在状态 Issue 网页把正文恢复为下文的 idle JSON（仅限这次尚未提交的演示），再继续。
+owner 自动使用 GitHub CLI 当前登录账号，不能指定其他人。只要当前是 idle，任一具备权限的协作者都可以申请；已有占用时申请会失败。
 
-3. 给自己分配资格：
+### 2. 修改、提交并推送
 
 ```powershell
-node submit-queue/queue.mjs grant D0503 REQ-DEMO-001 feature/REQ-DEMO-001
-node submit-queue/queue.mjs check
-git push -u origin feature/REQ-DEMO-001
+Set-Content -Path submit-demo.txt -Value 'REQ-REAL-001: real push test'
+git add submit-demo.txt
+git commit -m "REQ-REAL-001: add submission test"
+git push origin main
 ```
 
-`check` 应显示放行；正常 push 会实际经过 pre-push。
+持有人对授权分支的推送会放行。其他账号、其他分支、删除分支和标签推送均会被钩子阻止。
 
-4. 固定本次来源 SHA，开始内网同步：
+### 3. 开始同步内网
+
+由本次 grant 成功的本人执行：
 
 ```powershell
 node submit-queue/queue.mjs sync
-node submit-queue/queue.mjs check
 ```
 
-`sync` 从 GitHub 读取已推送分支的完整 SHA，记录为 `sourceSha`，并把阶段切为 `internal_sync`。此时包括 D0503 自己在内都应被阻止。内网只处理已经确认的需求提交范围，不再追随外网最新分支。
+脚本取得外网已推送分支的完整 SHA，记录为 sourceSha，并进入 internal_sync。此时所有人的外网推送暂停，包括持有人本人。只同步已经确认的需求提交范围，不再追随外网分支的新变化。
 
-5. 完成内网同步后交接：
+其他账号不能执行持有人的 sync 或 finish，维护人也没有脚本中的代办权限。
+
+### 4. 内网合入完成后释放
+
+由本次持有人先核对内网远端 MR 已合入，再执行：
 
 ```powershell
-node submit-queue/queue.mjs finish --confirm-merged DEMO-INNER-MR-001
+node submit-queue/queue.mjs finish --confirm-merged INNER-MR-123
 ```
 
-测试时该编号代表模拟内网合入；正式使用时必须先核对内网远端 MR 已合入，再填写可在该外网仓库共享的合入编号。此命令不会自动核验内网，也不会替你合并内网代码。它在 Issue 评论记录交接，再把正文恢复 idle，随后可以 grant 下一人。
+将编号换成可在外网仓库共享的实际合入编号。脚本不自动核验内网，也不会替你合入内网代码；它把确认记录写入 Issue 评论，再恢复 idle。下一位协作者可以申请自己的需求。
 
-## 状态 Issue
+仅测试流程时，可以使用 `DEMO-INNER-MR-001`；以 `DEMO-` 开头的编号会明确记录为模拟内网合入。
 
-正文只包含 JSON，不在 JSON 外追加说明。排队申请、进度和历史放在评论中。初始状态：
+## 状态和权限
+
+Issue 正文只保存 JSON；排队申请、进度和历史放在评论中：
 
 ```json
 {
@@ -119,13 +107,30 @@ node submit-queue/queue.mjs finish --confirm-merged DEMO-INNER-MR-001
 }
 ```
 
-| 阶段 | 行为 |
+| 操作或阶段 | 规则 |
 | --- | --- |
-| `idle` | 没有分配资格，阻止外网推送 |
-| `external_submit` | 只放行 owner 对指定 branch 的推送；拒绝删除、标签和其他分支 |
-| `internal_sync` | 阻止所有外网推送，保存固定 sourceSha |
+| init | 仅配置中的维护人初始化 Issue |
+| grant | 空闲时，具备权限的登录账号为自己申请 |
+| sync / finish | 仅当前持有人本人 |
+| idle | 尚无人申请，阻止外网推送 |
+| external_submit | 仅放行 owner 对指定分支的推送 |
+| internal_sync | 暂停所有外网推送，保存 sourceSha |
 
-状态由维护人逐次分配。这不是自动抢占锁：不支持多名维护人同时 grant，也不能保证切换阶段前已通过本地检查的推送被撤回。Issue 编辑权限和本地脚本都不是服务端权限门禁。
+## 同时申请
+
+grant 使用短暂的 GitHub 标签 `submit-queue-grant-lock` 作为申请互斥锁：先创建唯一引用，再重新读取 Issue；只有仍为空闲时才写入自己的资格，最后删除本次取得的锁标签。两个申请同时发生时，不会仅凭各自读到的旧 idle 状态都成功。此技术标签不是开发分支，不存放业务代码。
+
+如果申请进程中断或网络异常，锁标签可能残留，后续申请会失败。先查看 Issue；由维护人确认没有正在执行的申请后，人工清理该技术标签。不要在其他人正在申请时删除它。状态更新与标签清理不是跨接口事务，网络异常后应先查看 status，避免盲目重试。
+
+本地钩子不能验证实际 SSH/HTTPS 推送身份，也不能阻止关闭钩子、修改脚本、直接编辑 Issue 或通过网页更新仓库。阶段切换也不能撤回已经通过本地检查的在途推送。这是协作约束，不是 GitHub 服务端权限门禁；所有协作者都需使用并启用当前脚本。
+
+## 本地离线测试
+
+```powershell
+node --test submit-queue/queue.test.mjs
+```
+
+覆盖放行、拦截、持有人权限、并发申请、占用不可覆盖、失败清理等情况，不修改 GitHub 状态。
 
 ## 停用本地钩子
 
